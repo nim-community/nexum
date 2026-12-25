@@ -1,5 +1,8 @@
 # Nexum
 
+[![Test](https://github.com/nim-community/nexum/actions/workflows/test.yml/badge.svg)](https://github.com/nim-community/nexum/actions/workflows/test.yml)
+[![nimble](https://img.shields.io/badge/nimble-0.2.0-blue)](https://nimble.directory/pkg/nexum)
+
 > A compile-time reactive web framework for Nim.  
 > Zero virtual DOM. Full SSR. Partial hydration.
 
