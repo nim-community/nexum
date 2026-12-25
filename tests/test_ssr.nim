@@ -232,3 +232,12 @@ suite "SSR Renderer":
       buildHtml:
         `div`(class = "box"): "hi"
     check Box() == "<div class=\"box\">hi</div>"
+
+  test "buildHtml strips loop key attribute from SSR HTML":
+    proc KeyList(): auto =
+      let items = @[1, 2]
+      buildHtml:
+        ul:
+          for x in items:
+            li(key = x, class = "it"): $x
+    check KeyList() == "<ul><!--nexum:for--><li class=\"it\">1</li><li class=\"it\">2</li><!--/nexum:for--></ul>"

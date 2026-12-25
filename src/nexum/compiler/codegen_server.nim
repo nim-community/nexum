@@ -25,6 +25,8 @@ proc genNode(ir: IrNode; stmts: var seq[NimNode]) =
       newLit("<" & ir.tag)
     ))
     for at in ir.attrs:
+      if at.name == "key":
+        continue
       case at.kind
       of avStatic:
         stmts.add(newCall(
@@ -84,15 +86,17 @@ proc genNode(ir: IrNode; stmts: var seq[NimNode]) =
   of nkComponent:
     stmts.add(newCall(
       newDotExpr(ident"ctx", ident"write"),
-      ir.compProps
+      stripKeyArgs(ir.compProps)
     ))
 
   of nkIsland:
+    var tableConstr = newTree(nnkTableConstr)
+    for (key, val) in ir.islandProps:
+      if key == "key":
+        continue
+      tableConstr.add(newTree(nnkExprColonExpr, newLit(key), val))
     var propsExpr: NimNode
-    if ir.islandProps.len > 0:
-      var tableConstr = newTree(nnkTableConstr)
-      for (key, val) in ir.islandProps:
-        tableConstr.add(newTree(nnkExprColonExpr, newLit(key), val))
+    if tableConstr.len > 0:
       propsExpr = newCall(ident"%*", tableConstr)
     else:
       propsExpr = newCall(ident"newJObject")

@@ -54,6 +54,7 @@ class DomNode {
   }
   appendChild(c) { return this.insertBefore(c, null); }
   insertBefore(c, ref) {
+    if (c === ref) return c;
     if (c.nodeType === 11) {
       for (const child of [...c.childNodes]) this.insertBefore(child, ref);
       return c;
@@ -139,6 +140,10 @@ class DomElement extends DomNode {
     this.nodeName = this.tagName;
     this._attrs = {};
     this.value = '';
+    this.disabled = false;
+    this.checked = false;
+    this.hidden = false;
+    this.namespaceURI = null;
   }
   get className() { return this._attrs.class || ''; }
   set className(v) { this._attrs.class = String(v); }
@@ -174,6 +179,7 @@ class DomElement extends DomNode {
     if (k === 'value') this.value = String(v);
   }
   getAttribute(k) { return k in this._attrs ? this._attrs[k] : null; }
+  hasAttribute(k) { return k in this._attrs; }
   removeAttribute(k) { delete this._attrs[k]; }
   get pathname() { return this._urlPart('pathname'); }
   get search() { return this._urlPart('search'); }
@@ -214,6 +220,12 @@ class DomDocument extends DomNode {
   }
   createElement(tag) {
     const el = new DomElement(tag);
+    el.ownerDocument = this;
+    return el;
+  }
+  createElementNS(ns, tag) {
+    const el = new DomElement(tag);
+    el.namespaceURI = ns;
     el.ownerDocument = this;
     return el;
   }
@@ -278,7 +290,7 @@ function serialize(n) {
 function parseHtml(html, doc) {
   const root = doc.createDocumentFragment();
   const stack = [root];
-  const tokenRe = /<!--([\s\S]*?)-->|<\/([a-zA-Z0-9-]+)\s*>|<([a-zA-Z0-9-]+)((?:\s+[^\s=>]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))*)\s*\/?>|([^<]+)/g;
+  const tokenRe = /<!--([\s\S]*?)-->|<\/([a-zA-Z0-9-]+)\s*>|<([a-zA-Z0-9-]+)((?:\s+[^\s=>]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))*)\s*(\/?)>|([^<]+)/g;
   let m;
   while ((m = tokenRe.exec(html)) !== null) {
     const parent = stack[stack.length - 1];
@@ -291,6 +303,9 @@ function parseHtml(html, doc) {
       }
     } else if (m[3] !== undefined) {
       const el = doc.createElement(m[3]);
+      if (el._tagLower === 'svg' || (parent && parent.namespaceURI === 'http://www.w3.org/2000/svg' && el._tagLower !== 'foreignobject')) {
+        el.namespaceURI = 'http://www.w3.org/2000/svg';
+      }
       const attrStr = m[4] || '';
       const attrRe = /([^\s=]+)\s*=\s*("([^"]*)"|'([^']*)'|([^\s>]+))/g;
       let a;
@@ -299,9 +314,9 @@ function parseHtml(html, doc) {
         el.setAttribute(a[1], decodeEntities(val));
       }
       parent.appendChild(el);
-      if (!VOID_TAGS.has(el._tagLower)) stack.push(el);
-    } else if (m[5] !== undefined) {
-      parent.appendChild(doc.createTextNode(decodeEntities(m[5])));
+      if (!VOID_TAGS.has(el._tagLower) && m[5] !== '/') stack.push(el);
+    } else if (m[6] !== undefined) {
+      parent.appendChild(doc.createTextNode(decodeEntities(m[6])));
     }
   }
   return [...root.childNodes];

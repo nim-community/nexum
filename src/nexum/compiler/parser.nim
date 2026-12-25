@@ -1,6 +1,6 @@
 ## Nexum Compiler — Parser: buildHtml DSL → Intermediate Representation (IR)
 
-import std/macros
+import std/[macros, strutils]
 
 type
   ## The shape of a compiled template
@@ -75,6 +75,47 @@ proc extractProps(compCall: NimNode): seq[(string, NimNode)] =
 
 proc parseStmt(n: NimNode): IrNode
 
+proc stripKeyArgs*(node: NimNode): NimNode =
+  ## Removes `key = ...` keyword args from a component call AST.
+  if node == nil or node.len == 0:
+    return node
+  result = newNimNode(node.kind)
+  result.add(node[0])
+  for i in 1 ..< node.len:
+    let arg = node[i]
+    if arg.kind == nnkExprEqExpr and arg.len >= 2 and $arg[0] == "key":
+      continue
+    result.add(arg)
+
+proc markSvgContext(ir: IrNode; inSvg = false) =
+  ## Propagates SVG namespace context through elements and control-flow blocks.
+  case ir.kind
+  of nkElement:
+    let tagLower = ir.tag.toLowerAscii()
+    let hereSvg = inSvg or tagLower == "svg"
+    ir.isSvg = hereSvg
+    let childInSvg = if tagLower == "foreignobject": false else: hereSvg
+    for ch in ir.children:
+      markSvgContext(ch, childInSvg)
+  of nkFragment:
+    for ch in ir.fragmentChildren:
+      markSvgContext(ch, inSvg)
+  of nkIf:
+    for b in ir.ifBranches:
+      for ch in b.body:
+        markSvgContext(ch, inSvg)
+    for ch in ir.ifElse:
+      markSvgContext(ch, inSvg)
+  of nkFor:
+    for ch in ir.forBody:
+      markSvgContext(ch, inSvg)
+  of nkCase:
+    for b in ir.caseBranches:
+      for ch in b.body:
+        markSvgContext(ch, inSvg)
+  else:
+    discard
+
 proc parseBuildHtml*(body: NimNode): IrNode =
   ## Entry point: converts the body of a `buildHtml:` block into IR.
   result = IrNode(kind: nkFragment, fragmentChildren: @[])
@@ -87,6 +128,7 @@ proc parseBuildHtml*(body: NimNode): IrNode =
         result.fragmentChildren.add(parseStmt(stmt))
   else:
     result.fragmentChildren.add(parseStmt(body))
+  markSvgContext(result, false)
 
 proc parseStmt(n: NimNode): IrNode =
   case n.kind

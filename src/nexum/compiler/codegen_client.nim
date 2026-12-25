@@ -26,12 +26,45 @@ proc appendToParent(parentVar, childVar: string): NimNode =
 proc createDomCall(methName: string; args: openArray[NimNode]): NimNode =
   newCall(newDotExpr(ident"document", ident(methName)), args)
 
-proc makeForNode(ir: IrNode; bodyStmts: seq[NimNode]): NimNode =
+proc makeLoopNode(loopVars: seq[NimNode]; iterable: NimNode; bodyStmts: seq[NimNode]): NimNode =
   result = newNimNode(nnkForStmt)
-  for v in ir.forVars:
+  for v in loopVars:
     result.add(v)
-  result.add(ir.forIterable)
+  result.add(iterable)
   result.add(newStmtList(bodyStmts))
+
+proc makeForNode(ir: IrNode; bodyStmts: seq[NimNode]): NimNode =
+  result = makeLoopNode(ir.forVars, ir.forIterable, bodyStmts)
+
+
+
+proc findKeyInCall(node: NimNode): NimNode =
+  if node == nil: return nil
+  for i in 1 ..< node.len:
+    let arg = node[i]
+    if arg.kind == nnkExprEqExpr and arg.len >= 2 and $arg[0] == "key":
+      return arg[1]
+  result = nil
+
+proc findBodyKeyExpr(nodes: seq[IrNode]): NimNode =
+  for ir in nodes:
+    case ir.kind
+    of nkElement:
+      for at in ir.attrs:
+        if at.name == "key":
+          if at.kind == avStatic:
+            return newLit(at.sval)
+          elif at.kind == avDynamic:
+            return at.dval
+    of nkComponent, nkIsland:
+      let k = findKeyInCall(ir.compProps)
+      if k != nil: return k
+    of nkFragment:
+      let k = findBodyKeyExpr(ir.fragmentChildren)
+      if k != nil: return k
+    else:
+      discard
+  result = nil
 
 proc buildIfStmt(ir: IrNode; state: var ClientGenState; targetParent: string): NimNode =
   var ifStmt = newTree(nnkIfStmt)
@@ -201,17 +234,136 @@ proc genControlFlow(ir: IrNode; state: var ClientGenState; parentVar: string;
 
   result = genReactiveBlock(startText, endText, parentVar, ir, kind, state, stmts)
 
+proc substituteIdents(n: NimNode; names, replacements: seq[string]): NimNode =
+  if n.kind == nnkIdent:
+    let s = $n
+    for i in 0 ..< names.len:
+      if s == names[i]:
+        return ident(replacements[i])
+    return n
+  result = copyNimNode(n)
+  for i, ch in n:
+    # Skip field selectors (`x.field`) and keyword argument labels (`name = v`).
+    if (n.kind == nnkDotExpr and i == 1) or (n.kind == nnkExprEqExpr and i == 0):
+      result.add(ch)
+    else:
+      result.add(substituteIdents(ch, names, replacements))
+
+proc addUntypedVar(stmts: var seq[NimNode]; name: string; typ: NimNode) =
+  stmts.add(newTree(nnkVarSection, newTree(nnkIdentDefs, ident(name), typ, newEmptyNode())))
+
+proc genKeyedFor(ir: IrNode; keyExpr: NimNode; state: var ClientGenState;
+                 parentVar: string; stmts: var seq[NimNode]): string =
+  let startVar = state.nextVar("startA")
+  let endVar = state.nextVar("endA")
+  let rangesVar = state.nextVar("keyedRanges")
+  let loopDataVar = state.nextVar("loopData")
+  let newKeysVar = state.nextVar("newKeys")
+  let buildersVar = state.nextVar("builders")
+  let idxVar = state.nextVar("itemIdx")
+  let targetVar = state.nextVar("itemTarget")
+  let ownerVar = state.nextVar("itemOwner")
+  let factoryVar = state.nextVar("makeBuilder")
+
+  # Hydration binds the initial SSR block via existing queue-aware DOM creation.
+  let bindStmt = buildForStmt(ir, state, parentVar)
+
+  # Factory proc takes each loop variable by value (fresh frame per call) and
+  # references fresh parameter identifiers substituted into generated item code,
+  # avoiding shared loop-variable capture slots. New items render under their own
+  # effect owner (`owner`) so reused rows keep live inner bindings across re-runs.
+  var itemBodyStmts: seq[NimNode] = @[]
+  for ch in ir.forBody:
+    discard genNode(ch, state, targetVar, itemBodyStmts)
+
+  var origNames: seq[string] = @[]
+  var paramNames: seq[string] = @[]
+  var factoryParams: seq[NimNode] = @[ident"ItemBuilder"]
+  var factoryArgs: seq[NimNode] = @[]
+  for i, lv in ir.forVars:
+    origNames.add($lv)
+    let pName = state.nextVar("loopParam")
+    paramNames.add(pName)
+    factoryParams.add(newIdentDefs(ident(pName), ident"auto"))
+    factoryArgs.add(ident($lv))
+
+  let substitutedBody = substituteIdents(newStmtList(itemBodyStmts), origNames, paramNames)
+  let builderLambda = newProc(
+    params = @[newEmptyNode(),
+      newIdentDefs(ident(targetVar), ident"Node"),
+      newIdentDefs(ident(ownerVar), ident"Effect")],
+    body = newStmtList(
+      newCall(ident"runInEffectOwner", ident(ownerVar),
+        newProc(body = newStmtList(substitutedBody), procType = nnkLambda))
+    ),
+    procType = nnkLambda
+  )
+
+  let factoryProc = newProc(name = ident(factoryVar), params = factoryParams,
+    body = newStmtList(builderLambda), procType = nnkProcDef)
+
+  let callBuilder = newCall(newTree(nnkBracketExpr, ident(buildersVar), ident(idxVar)),
+    ident(targetVar), ident(ownerVar))
+  let renderLambda = newProc(
+    params = @[newEmptyNode(),
+      newIdentDefs(ident(idxVar), ident"int"),
+      newIdentDefs(ident(targetVar), ident"Node"),
+      newIdentDefs(ident(ownerVar), ident"Effect")],
+    body = newStmtList(callBuilder),
+    procType = nnkLambda
+  )
+
+  let loopBody = @[
+    newCall(newDotExpr(ident(newKeysVar), ident"add"), newCall(ident"$", keyExpr)),
+    newCall(newDotExpr(ident(buildersVar), ident"add"),
+      newCall(ident(factoryVar), factoryArgs))
+  ]
+
+  var csrStmts: seq[NimNode] = @[
+    newLetStmt(ident(loopDataVar), ir.forIterable),
+    factoryProc
+  ]
+  addUntypedVar(csrStmts, newKeysVar, newTree(nnkBracketExpr, ident"seq", ident"string"))
+  addUntypedVar(csrStmts, buildersVar, newTree(nnkBracketExpr, ident"seq", ident"ItemBuilder"))
+  csrStmts.add(makeLoopNode(ir.forVars, ident(loopDataVar), loopBody))
+  csrStmts.add(newCall(ident"patchKeyedChildren",
+    ident(startVar), ident(endVar), ident(newKeysVar), renderLambda, ident(rangesVar)))
+
+  let effectBody = newStmtList(
+    newTree(nnkIfStmt,
+      newTree(nnkElifBranch, ident"nexumHydrating", newStmtList(bindStmt)),
+      newTree(nnkElse, newStmtList(csrStmts)))
+  )
+
+  stmts.add(newLetStmt(ident(startVar), createDomCall("createComment", [newLit("nexum:for")])))
+  stmts.add(appendToParent(parentVar, startVar))
+  addUntypedVar(stmts, endVar, ident"Node")
+  addUntypedVar(stmts, rangesVar, newTree(nnkBracketExpr, ident"seq", ident"KeyedItemRange"))
+  stmts.add(newCall(ident"createEffect", newProc(body = effectBody, procType = nnkLambda)))
+
+  stmts.add(newAssignment(ident(endVar), createDomCall("createComment", [newLit("/nexum:for")])))
+  stmts.add(appendToParent(parentVar, endVar))
+  result = startVar
+
 proc genNode(ir: IrNode; state: var ClientGenState; parentVar: string;
              stmts: var seq[NimNode]): string =
   case ir.kind
   of nkElement:
     let varName = state.nextVar()
-    stmts.add(newLetStmt(
-      ident(varName),
-      createDomCall("createElement", [newLit(ir.tag)])
-    ))
+    if ir.isSvg:
+      stmts.add(newLetStmt(
+        ident(varName),
+        createDomCall("createElementNS", [newLit("http://www.w3.org/2000/svg"), newLit(ir.tag)])
+      ))
+    else:
+      stmts.add(newLetStmt(
+        ident(varName),
+        createDomCall("createElement", [newLit(ir.tag)])
+      ))
 
     for at in ir.attrs:
+      if at.name == "key":
+        continue
       case at.kind
       of avStatic:
         stmts.add(newCall(
@@ -220,11 +372,7 @@ proc genNode(ir: IrNode; state: var ClientGenState; parentVar: string;
         ))
       of avDynamic:
         let effectBody = newStmtList(
-          newCall(
-            newDotExpr(ident(varName), ident"setAttr"),
-            newLit(at.name),
-            newCall(ident"cstring", newCall(ident"$", at.dval))
-          )
+          newCall(ident"applyAttr", ident(varName), newLit(at.name), at.dval)
         )
         stmts.add(newCall(
           ident"createEffect",
@@ -285,17 +433,19 @@ proc genNode(ir: IrNode; state: var ClientGenState; parentVar: string;
 
   of nkComponent:
     let varName = state.nextVar()
-    stmts.add(newLetStmt(ident(varName), ir.compProps))
+    stmts.add(newLetStmt(ident(varName), stripKeyArgs(ir.compProps)))
     if parentVar != "":
       stmts.add(appendToParent(parentVar, varName))
     result = varName
 
   of nkIsland:
     var propsJson: NimNode
-    if ir.islandProps.len > 0:
-      var tableConstr = newTree(nnkTableConstr)
-      for (key, val) in ir.islandProps:
-        tableConstr.add(newTree(nnkExprColonExpr, newLit(key), val))
+    var tableConstr = newTree(nnkTableConstr)
+    for (key, val) in ir.islandProps:
+      if key == "key":
+        continue
+      tableConstr.add(newTree(nnkExprColonExpr, newLit(key), val))
+    if tableConstr.len > 0:
       propsJson = newCall(ident"%*", tableConstr)
     else:
       propsJson = newCall(ident"newJObject")
@@ -334,8 +484,12 @@ proc genNode(ir: IrNode; state: var ClientGenState; parentVar: string;
       "nexum:if", "/nexum:if", nkIf)
 
   of nkFor:
-    result = genControlFlow(ir, state, parentVar, stmts,
-      "nexum:for", "/nexum:for", nkFor)
+    let keyExpr = findBodyKeyExpr(ir.forBody)
+    if keyExpr != nil and parentVar != "":
+      result = genKeyedFor(ir, keyExpr, state, parentVar, stmts)
+    else:
+      result = genControlFlow(ir, state, parentVar, stmts,
+        "nexum:for", "/nexum:for", nkFor)
 
   of nkCase:
     result = genControlFlow(ir, state, parentVar, stmts,

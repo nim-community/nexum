@@ -1,4 +1,4 @@
-version       = "0.2.0"
+version       = "0.3.0"
 author        = "Nexum Contributors"
 description   = "Compile-time reactive web framework for Nim with SSR & Islands"
 license       = "AGPL-3.0"

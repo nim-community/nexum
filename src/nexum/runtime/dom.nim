@@ -104,7 +104,41 @@ proc createComment*(d: Document; text: cstring): Node =
     nexumHydrationMismatch = true
   jsCreateComment(d, text)
 
+proc jsCreateElementNS(d: Document; ns, tag: cstring): Element {.importjs: "#.createElementNS(#, #)".}
+proc createElementNS*(d: Document; ns, tag: cstring): Element =
+  if nexumHydrating:
+    if nexumHydrateIndex < nexumHydrateQueue.len:
+      let n = nexumHydrateQueue[nexumHydrateIndex]
+      if n.nodeType == ElementNode:
+        let el = cast[Element](n)
+        if tagNameEq(el, tag):
+          inc nexumHydrateIndex
+          return el
+    nexumHydrationMismatch = true
+  jsCreateElementNS(d, ns, tag)
+
 proc createDocumentFragment*(d: Document): Node {.importjs: "#.createDocumentFragment()".}
+
+proc applyBoolAttr(el: Element; name: cstring; value: bool) {.
+  importjs: "(function(el, name, val){ if (name in el) { el[name] = val; } if (val) { el.setAttribute(name, ''); } else { el.removeAttribute(name); } })(#, #, #)".}
+
+proc applyValueAttr(el: Element; name: cstring; value: cstring) {.
+  importjs: "(function(el, name, val){ if (name === 'value') { el.value = val; } else { el.setAttribute(name, val); } })(#, #, #)".}
+
+proc applyAttr*(el: Element; name: cstring; value: bool) =
+  ## Applies a dynamic boolean attribute: syncs the DOM property when present
+  ## and toggles the HTML boolean attribute.
+  applyBoolAttr(el, name, value)
+
+proc applyAttr*(el: Element; name: cstring; value: string) =
+  ## Applies a dynamic string attribute; `value` is synced via the DOM property.
+  applyValueAttr(el, name, cstring(value))
+
+proc applyAttr*(el: Element; name: cstring; value: cstring) =
+  applyValueAttr(el, name, value)
+
+proc applyAttr*[T](el: Element; name: cstring; value: T) =
+  applyValueAttr(el, name, cstring($value))
 
 proc jsAppendChild(parent, child: Node) {.importjs: "#.appendChild(#)".}
 proc appendChild*(parent, child: Node) =

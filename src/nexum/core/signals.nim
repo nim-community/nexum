@@ -162,6 +162,23 @@ proc createEffect*(fn: EffectFn) =
     onEffectCreated(e)
   e.fn()
 
+proc runInEffectOwner*(owner: Effect; body: proc() {.closure.}) =
+  ## Runs `body` with `owner` as current effect so nested createEffect calls
+  ## belong to `owner` (not the surrounding effect) and survive owner-less re-runs.
+  let prev = currentEffect
+  currentEffect = owner
+  try:
+    body()
+  finally:
+    currentEffect = prev
+
+proc disposeEffectOwner*(owner: Effect) =
+  ## Disposes all effects/cleanups attached to an item owner and marks it disposed.
+  if owner == nil:
+    return
+  owner.disposed = true
+  cleanupEffect(owner)
+
 proc memo*[T](fn: proc(): T {.closure.}): Memo[T] =
   inc sourceUidCounter
   let m = Memo[T](dirty: true, uid: sourceUidCounter)

@@ -164,8 +164,10 @@ DSL rules:
 - **String literals** → Static text nodes.
 - **`&` infix / `$` prefix** → Dynamic text (read from expressions).
 - **`if` / `for` / `case`** → Reactive control flow on the client (wrapped in `createEffect`), bounded by SSR comment anchors `<!--nexum:if-->` / `<!--nexum:for-->` / `<!--nexum:case-->` and their closing pairs. Anchors are also used to insert updates before trailing siblings.
+- **Keyed lists (`for`)** → Add a `key = expr` attribute on the row element (`li(key = item.id): ...`) or `key =` argument on a row component to enable keyed DOM reuse. Matching items keep their DOM nodes and live inner signal bindings (rendered under per-item effect owners); removed items dispose their owners. Unkeyed `for` rebuilds the block between anchors. `key` is stripped from HTML output, SSR attributes, and component/island calls.
+- **SVG** → Elements inside `<svg>` (including inside `if`/`for`/`case` bodies, stopping at `<foreignObject>` children) use `document.createElementNS` with the SVG namespace (`dom.createElementNS` is hydration-aware).
 - **Attributes with `on` prefix** → Treated as event handlers (`avEvent`).
-- **Other non-string expressions** → Treated as dynamic attributes (`avDynamic`).
+- **Other non-string expressions** → Treated as dynamic attributes (`avDynamic`), applied via `applyAttr`: `bool` values sync the DOM property and toggle the HTML attribute (`disabled`, `checked`, etc.); `value` is synced via the `.value` property; other values fall back to `setAttribute($value)`.
 - **Other expressions** → Appended as DOM nodes or rendered as text via `appendValue`.
 
 ### Components and Islands

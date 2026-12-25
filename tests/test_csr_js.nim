@@ -97,6 +97,65 @@ when defined(js):
         `div`(class = "m"):
           button(id = "m-btn", onclick = proc(ev: Event) = mCount.set(mCount() + 1)): "new"
 
+  # ------------------------------------------------------------------
+  # Signals & components for keyed lists, form props, and SVG
+  # ------------------------------------------------------------------
+  let isDisabledSig = signal(true)
+  let inputTextSig = signal("initial")
+  let svgShow = signal(true)
+  let sharedTick = signal(0)
+  let rows = signal(@[(id: 1, label: "one"), (id: 2, label: "two"), (id: 3, label: "three")])
+
+  proc propBool(e: Element; name: cstring): bool {.importjs: "#[#]".}
+  proc jsGetPropStr(e: Element; name: cstring): cstring {.importjs: "#[#]".}
+  proc hasAttr(e: Element; name: cstring): bool {.importjs: "#.hasAttribute(#)".}
+  proc nsOf(e: Element): cstring {.importjs: "#.namespaceURI".}
+
+  proc FormBitsView(): Node =
+    buildHtml:
+      `div`(id = "form-bits"):
+        button(id = "bool-btn", disabled = isDisabledSig()): "toggle"
+        input(id = "prop-input", value = inputTextSig())
+
+  proc SvgView(): Node =
+    buildHtml:
+      svg(viewBox = "0 0 24 24", class = "icon"):
+        if svgShow():
+          circle(cx = "12", cy = "12", r = "10")
+        g:
+          path(d = "M0 0L10 10")
+
+  proc KeyedListView(): Node =
+    buildHtml:
+      `div`(id = "keyed-wrap"):
+        `ul`(id = "keyed-ul"):
+          for row in rows():
+            li(key = row.id, class = "k-row"):
+              span(class = "k-label"): row.label
+              span(class = "k-tick"): $sharedTick()
+          `p`(id = "keyed-after"): "after-rows"
+
+  let compRows = signal(@[(id: 10, label: "a"), (id: 20, label: "b")])
+  let kiRows = signal(@[(id: 1, label: "s1"), (id: 2, label: "s2")])
+
+  proc KeyRowComp(label: string): Node =
+    buildHtml:
+      li(class = "comp-row"): $label
+
+  proc KeyCompList(): Node =
+    buildHtml:
+      `ul`(id = "comp-ul"):
+        for row in compRows():
+          KeyRowComp(key = row.id, label = row.label)
+        `p`(id = "comp-tail"): "tail"
+
+  island:
+    proc KeyedHydrateIsland*(props: JsonNode): Node =
+      buildHtml:
+        `div`(id = "kh-root"):
+          for row in kiRows():
+            li(key = row.id, class = "kh-li"): $row.label
+
   type StepFn = proc()
   var steps: seq[StepFn] = @[]
 
@@ -287,6 +346,134 @@ when defined(js):
     fireWindowEvent("popstate")
   step("verify popstate route"):
     check(t(appRoot) == "user:99", "popstate should render user:99, got: " & t(appRoot))
+
+  # ------------------------------------------------------------------
+  # 5. Boolean attributes and value property binding
+  # ------------------------------------------------------------------
+  step("mount form bits and verify boolean property + attribute initially true"):
+    let panel = document.createElement(cstring"div")
+    panel.setAttr(cstring"id", cstring"form-host")
+    document.body.appendChild(panel)
+    panel.appendChild(FormBitsView())
+    let btn = panel.querySelector(cstring"#bool-btn")
+    check(propBool(btn, cstring"disabled"), "button.disabled should be true initially")
+    check(hasAttr(btn, cstring"disabled"), "disabled attribute should be present initially")
+    let inp = panel.querySelector(cstring"#prop-input")
+    check($jsGetPropStr(inp, cstring"value") == "initial", "input value property should start as initial")
+
+  step("set disabled false and update value signal"):
+    isDisabledSig.set(false)
+    inputTextSig.set("from-signal")
+  step("verify disabled property and attribute removed, value property updated"):
+    let btn = byId("bool-btn")
+    check(not propBool(btn, cstring"disabled"), "button.disabled should be false after signal change")
+    check(not hasAttr(btn, cstring"disabled"), "disabled attribute should be removed when false")
+    let inp = byId("prop-input")
+    check($jsGetPropStr(inp, cstring"value") == "from-signal", "input.value property should sync to from-signal")
+
+  # ------------------------------------------------------------------
+  # 6. SVG namespace creation via createElementNS (including inside if)
+  # ------------------------------------------------------------------
+  step("mount SVG view and verify SVG namespace on svg/circle/g/path"):
+    let svgHost = document.createElement(cstring"div")
+    document.body.appendChild(svgHost)
+    svgHost.appendChild(SvgView())
+    let svgEl = svgHost.querySelector(cstring"svg")
+    let circleEl = svgHost.querySelector(cstring"circle")
+    check(svgEl != nil and circleEl != nil, "svg and circle should exist in DOM")
+    check($nsOf(svgEl) == "http://www.w3.org/2000/svg", "svg namespaceURI mismatch")
+    check($nsOf(circleEl) == "http://www.w3.org/2000/svg", "circle inside if must also be in SVG namespace")
+    for pathEl in svgHost.querySelectorAll(cstring"path"):
+      check($nsOf(pathEl) == "http://www.w3.org/2000/svg", "path namespaceURI must be SVG")
+
+  step("toggle svgShow false removes circle and re-adds on true"):
+    svgShow.set(false)
+  step("verify circle removed"):
+    check(document.querySelector(cstring"circle") == nil, "circle should be removed when svgShow=false")
+  step("re-enable svgShow"):
+    svgShow.set(true)
+  step("verify circle restored in SVG namespace"):
+    let c2 = document.querySelector(cstring"circle")
+    check(c2 != nil and $nsOf(c2) == "http://www.w3.org/2000/svg", "restored circle must be SVG namespace")
+
+  # ------------------------------------------------------------------
+  # 7. Keyed `for` list reconciliation (key attribute on row element)
+  # ------------------------------------------------------------------
+  var savedLis: seq[Element] = @[]
+  var removedTickSpan: Element
+
+  step("mount keyed list and capture initial li nodes"):
+    let keyHost = document.createElement(cstring"div")
+    document.body.appendChild(keyHost)
+    keyHost.appendChild(KeyedListView())
+    let ul = byId("keyed-ul")
+    savedLis = ul.querySelectorAll(cstring"li")
+    check(savedLis.len == 3, "initial keyed list should render 3 li nodes")
+    check(byId("keyed-after") != nil, "trailing node present")
+    check(t(savedLis[0].querySelector(cstring"span.k-label")) == "one", "first row label should be one")
+
+  step("reorder keyed list [3, 1, 2]"):
+    rows.set(@[(id: 3, label: "three"), (id: 1, label: "one"), (id: 2, label: "two")])
+  step("verify reorder moved exact same DOM li nodes into right order before trailing p"):
+    let ul = byId("keyed-ul")
+    let nowLis = ul.querySelectorAll(cstring"li")
+    check(nowLis.len == 3, "still 3 li nodes after reorder")
+    check(nowLis[0] == savedLis[2] and nowLis[1] == savedLis[0] and nowLis[2] == savedLis[1],
+      "keyed reorder must reuse and move the existing li DOM nodes")
+    check(h(ul).find("keyed-after") > h(ul).find("three"), "trailing after-rows must stay after items")
+
+  step("verify reused row inner effects still alive after list re-run"):
+    sharedTick.set(1)
+  step("check inner tick text updated to 1 in moved rows"):
+    check(t(savedLis[0].querySelector(cstring"span.k-tick")) == "1",
+      "reused row inner effect should still update text, got: " & t(savedLis[0].querySelector(cstring"span.k-tick")))
+
+  step("remove two rows and insert new one: keys [4, 2]"):
+    removedTickSpan = savedLis[0].querySelector(cstring"span.k-tick") # row id=1 is removed by keys [4, 2]
+    rows.set(@[(id: 4, label: "four"), (id: 2, label: "two")])
+  step("verify removal/new insertion order"):
+    let nowLis = byId("keyed-ul").querySelectorAll(cstring"li")
+    check(nowLis.len == 2, "list should now have 2 rows")
+    check(nowLis[1] == savedLis[1], "row id=2 must be reused at index 1")
+    check(t(nowLis[0].querySelector(cstring"span.k-label")) == "four", "new row id=4 inserted at index 0")
+  step("change sharedTick and ensure removed row effect no longer runs"):
+    sharedTick.set(99)
+  step("verify removed row tick stayed 1 and surviving row tick updated to 99"):
+    check(t(removedTickSpan) == "1", "removed row inner effect must be disposed (tick should stay 1)")
+    let lisNow = byId("keyed-ul").querySelectorAll(cstring"li")
+    check(t(lisNow[1].querySelector(cstring"span.k-tick")) == "99", "surviving row tick should be 99")
+
+  # 8. Component `key` argument (stripped from call) and post-hydration keyed update
+  step("mount component keyed list and capture component roots"):
+    let ch = document.createElement(cstring"div")
+    document.body.appendChild(ch)
+    ch.appendChild(KeyCompList())
+    let lis = byId("comp-ul").querySelectorAll(cstring"li")
+    check(lis.len == 2, "component keyed list initial 2 rows")
+    check(byId("comp-ul").innerHTML.len > 0, "component list html non-empty")
+
+  step("reorder component keys [20, 10] reuses component DOM"):
+    compRows.set(@[(id: 20, label: "b"), (id: 10, label: "a")])
+  step("verify component root DOM order swapped and reused"):
+    let ul = byId("comp-ul")
+    let lisNow = ul.querySelectorAll(cstring"li")
+    check(lisNow.len == 2, "still 2 component li rows")
+    check(t(lisNow[0]) == "b" and t(lisNow[1]) == "a", "component rows in new order, html=" & h(ul))
+
+  let khHost = document.createElement(cstring"div")
+  document.body.appendChild(khHost)
+  step("hydrate island containing keyed for and then update list"):
+    khHost.innerHTML = "<!--nexum-island start=\"KeyedHydrateIsland\" props='{}'-->" &
+      "<div id=\"kh-root\"><!--nexum:for--><li class=\"kh-li\">s1</li><li class=\"kh-li\">s2</li><!--/nexum:for--></div>" &
+      "<!--nexum-island end=\"KeyedHydrateIsland\"-->"
+    let khRootBefore = khHost.querySelector(cstring"#kh-root")
+    hydrateDocument(khHost)
+    check(khHost.querySelector(cstring"#kh-root") == khRootBefore, "keyed island root preserved on hydration")
+    kiRows.set(@[(id: 2, label: "s2"), (id: 3, label: "s3")])
+  step("verify post-hydration keyed list rebuild leaves no duplicate SSR nodes"):
+    let lis = khHost.querySelectorAll(cstring"li")
+    check(lis.len == 2, "after post-hydration update expect 2 li nodes, got " & $lis.len)
+    check(t(lis[0]) == "s2" and t(lis[1]) == "s3", "post-hydration list text mismatch: " & t(khHost))
 
   var stepsRun = 0
   proc runNext() =
