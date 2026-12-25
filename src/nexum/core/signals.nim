@@ -12,6 +12,7 @@ type
   Effect* = ref object
     fn*: EffectFn
     cleanups*: seq[CleanupFn]
+    children*: seq[Effect]
     sources*: HashSet[SourceBase] ## back-references for unsubscribing
     disposed*: bool
 
@@ -88,6 +89,10 @@ proc removeObserver*(s: SourceBase; e: Effect) =
   s.observers.keepItIf(it != e)
 
 proc cleanupEffect*(e: Effect) =
+  for child in e.children:
+    child.disposed = true
+    cleanupEffect(child)
+  e.children.setLen(0)
   for src in e.sources:
     src.removeObserver(e)
   e.sources.clear()
@@ -142,16 +147,20 @@ proc value*[T](s: Signal[T]): T = s.get(track)
 # ---------------------------------------------------------------------------
 
 proc createEffect*(fn: EffectFn) =
-  let e = Effect(fn: fn)
-  if onEffectCreated != nil:
-    onEffectCreated(e)
-  proc run() =
+  let e = Effect()
+  e.fn = proc() =
     cleanupEffect(e)
     let prev = currentEffect
     currentEffect = e
-    fn()
-    currentEffect = prev
-  run()
+    try:
+      fn()
+    finally:
+      currentEffect = prev
+  if currentEffect != nil:
+    currentEffect.children.add(e)
+  if onEffectCreated != nil:
+    onEffectCreated(e)
+  e.fn()
 
 proc memo*[T](fn: proc(): T {.closure.}): Memo[T] =
   inc sourceUidCounter

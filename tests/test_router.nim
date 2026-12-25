@@ -22,6 +22,14 @@ suite "Router":
     let (route, params) = r.match("/user/42")
     check route.handler(params) == "user:42"
 
+  test "query and hash stripped from params":
+    let r = newRouter()
+    r.addRoute("/user/:id", proc(params: Table[string, string]): string =
+      params.getOrDefault("id", "")
+    )
+    let (route, params) = r.match("/user/7?tab=bio#top")
+    check route.handler(params) == "7"
+
   test "404 fallback":
     let r = newRouter()
     r.addRoute("/", proc(params: Table[string, string]): string = "home")

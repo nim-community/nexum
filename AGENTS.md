@@ -9,7 +9,7 @@
 
 Nexum is an experimental frontend framework that uses Nim's macro system to perform at compile time what other frameworks do at runtime. It generates fine-grained DOM updates from reactive signals, produces server-rendered HTML with island hydration markers, and ships minimal JavaScript to the browser.
 
-**Status:** Experimental / Design phase. Core signal runtime and the `buildHtml` macro compiler are in place. Full hydration engine is under active design.
+**Status:** Experimental. Signal runtime, `buildHtml` client/server codegen, CSR with reactive control flow, and island hydration (with mismatch remount fallback) are working and covered by C and Node-executed JS tests.
 
 **License:** GNU Affero General Public License v3.0 (AGPL-3.0)
 
@@ -79,7 +79,7 @@ nexum/
 ## Build and Test Commands
 
 ```bash
-# Run all tests
+# Run all tests (C backend tests + JS runtime tests under Node)
 nimble test
 
 # Build the official static site (outputs to dist/)
@@ -147,40 +147,43 @@ count.set(1)    # triggers effect
 
 ### buildHtml DSL
 
-Templates are written inside the `buildHtml:` macro. The macro runs at compile time and produces different code for JS vs C backends.
+Templates are written inside the `buildHtml:` macro (exported from `import nexum`). The macro runs at compile time and produces different code for JS vs C backends. Note `div` is a Nim keyword, so write `` `div` `` with backticks.
 
 ```nim
 proc MyComponent(): auto =
   buildHtml:
-    div(class="card"):
+    `div`(class="card"):
       h2: "Title"
       p: "Body"
 ```
 
 DSL rules:
-- **Lowercase call** → HTML element (e.g., `div`, `span`).
+- **Lowercase call** → HTML element (e.g., `` `div` ``, `span`).
 - **Uppercase call** → Component reference (e.g., `MyComponent()`).
-- **`island Component()`** → Marks the component as a hydration island.
+- **`island Component()`** → Marks the component as a hydration island (component proc takes `props: JsonNode`).
 - **String literals** → Static text nodes.
 - **`&` infix / `$` prefix** → Dynamic text (read from expressions).
-- **`if` / `for` / `case`** → Control flow inside templates.
+- **`if` / `for` / `case`** → Reactive control flow on the client (wrapped in `createEffect`), bounded by SSR comment anchors `<!--nexum:if-->` / `<!--nexum:for-->` / `<!--nexum:case-->` and their closing pairs. Anchors are also used to insert updates before trailing siblings.
 - **Attributes with `on` prefix** → Treated as event handlers (`avEvent`).
 - **Other non-string expressions** → Treated as dynamic attributes (`avDynamic`).
+- **Other expressions** → Appended as DOM nodes or rendered as text via `appendValue`.
 
 ### Components and Islands
 
 - `@component` macro wraps the proc body in `runInScope(newScope())` so effects and cleanups are isolated per instance.
-- `@island` macro marks a component for client hydration. On JS, it registers a hydration factory in `islandRegistry`.
-- Islands emit SSR marker comments:
+- `@island` macro marks a component for client hydration. On JS, it registers a `proc(props: JsonNode, root: Element): Node` factory in `islandRegistry`.
+- `hydrateDocument` reuses SSR DOM nodes via hydration-aware wrappers in `runtime/dom.nim` (`nexumHydrating` flag). If structure mismatches (`nexumHydrationMismatch`) or hydration raises, the failed scope is disposed and the island subtree between markers is remounted client-side.
+- `startClient(app, renderFn)` hydrates when SSR island markers exist under root and hydration is enabled, otherwise mounts `renderFn()` via CSR. `startClient(app, router)` behaves analogously for routes.
+- Islands emit SSR marker comments (marker id is the proc name):
   ```html
-  <!--nexum-island start="Counter_7a3f" props='{...}'-->
+  <!--nexum-island start="Counter" props='{...}'-->
   <button>0</button>
-  <!--nexum-island end="Counter_7a3f"-->
+  <!--nexum-island end="Counter"-->
   ```
 
 ### Router
 
-`Router` is isomorphic. On the server it matches paths and returns HTML strings; on the client it returns DOM nodes and handles `history.pushState` navigation.
+`Router` is isomorphic. On the server it matches paths and returns HTML strings; on the client it returns DOM nodes, handles `history.pushState` navigation (`navigate`), strips `?query`/`#hash` before matching, intercepts same-origin `<a>` clicks (`setupLinkListener`), and handles `popstate`.
 
 ```nim
 let router = newRouter()
@@ -197,8 +200,9 @@ Tests live in `tests/` and are compiled as standalone binaries. When adding new 
 1. Prefer `std/unittest` for structured test suites (`suite` + `test`).
 2. For quick compile-time checks (e.g., macro internals), plain `assert` and `doAssert` are acceptable.
 3. Tests that exercise JS-only code from the C backend should wrap the JS code inside a macro (see `test_compiler.nim` for the pattern).
-4. The `tests/nim.cfg` file already sets `--path:"../src"`; do not hardcode relative paths in individual test files.
-5. Run the full suite with `nimble test` before committing.
+4. For real client DOM/signal tests on the JS backend, guard with `when defined(js):` and run via `nim js` + Node using the DOM shim in `tests/node_dom.cjs` (see `tests/test_csr_js.nim`, which `task test` runs automatically).
+5. The `tests/nim.cfg` file already sets `--path:"../src"`; do not hardcode relative paths in individual test files.
+6. Run the full suite with `nimble test` before committing (requires Node on PATH for the JS suite).
 
 ---
 

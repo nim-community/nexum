@@ -50,7 +50,7 @@ type
       ifBranches*: seq[tuple[cond: NimNode, body: seq[IrNode]]]
       ifElse*: seq[IrNode]
     of nkFor:
-      forVar*: NimNode
+      forVars*: seq[NimNode]
       forIterable*: NimNode
       forBody*: seq[IrNode]
     of nkCase:
@@ -113,9 +113,12 @@ proc parseStmt(n: NimNode): IrNode =
 
   of nnkForStmt:
     let body = parseBuildHtml(n[^1])
+    var vars: seq[NimNode] = @[]
+    for i in 0 ..< n.len - 2:
+      vars.add(n[i])
     result = IrNode(kind: nkFor,
-      forVar: n[0],
-      forIterable: n[1],
+      forVars: vars,
+      forIterable: n[^2],
       forBody: body.fragmentChildren)
 
   of nnkCaseStmt:

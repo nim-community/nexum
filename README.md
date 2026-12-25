@@ -11,33 +11,37 @@ Nexum is a next-generation frontend framework that leverages Nim's macro system 
 - **Isomorphic by default**: The same component code compiles to both a C server binary (emitting HTML strings) and a JS client bundle (mounting/hydrating DOM).
 - **Islands architecture**: Static pages ship **zero JS**. Only components marked `{.island.}` are hydrated on the client.
 
-## Quick Start (Vision)
+## Quick Start
 
 ```nim
+import std/json
 import nexum
 
-# A reactive component
-{.island.}
-component Counter:
-  var count = signal(0)
+let count = signal(0)
 
+# Island component: compiles to HTML on C and to DOM + signal effects on JS.
+island:
+  proc Counter*(props: JsonNode): auto =
+    buildHtml:
+      `div`(class = "card"):
+        button(onclick = proc(ev: Event) = count.set(count() + 1)): "Increment"
+        span: $count()
+
+# Server render (C backend) -> string with island markers
+proc Page(): auto =
   buildHtml:
-    button(onclick = () => count += 1):
-      text "Clicked "
-      text count
-      text " times"
+    island Counter()
 
-# Server entry
-proc main() =
-  let app = initApp()
-  # renderToString integrates with your HTTP server
-  echo renderPage(app, Counter())
-
-# Client entry
-proc start() =
-  let app = initApp()
-  startClient(app)
+when defined(js):
+  # Client mount into <div id="app"> (pure CSR when no SSR islands are present).
+  proc start() =
+    let app = initApp()
+    startClient(app, proc(): Node = Counter(%*{}))
+else:
+  echo Page()
 ```
+
+`buildHtml`, `startClient`, signals, and the island macro are all exported by `import nexum`. For pure CSR without islands, call `startClient(app, renderFn)` with a component returning a `Node`.
 
 ## Architecture
 

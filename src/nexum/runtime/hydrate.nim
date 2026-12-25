@@ -12,7 +12,7 @@ when not defined(js):
   {.error: "hydrate.nim targets JS only".}
 
 import std/[json, strutils, options, tables]
-import dom
+import dom, ../core/scope
 
 type
   IslandMarker* = object
@@ -60,10 +60,10 @@ proc parseIslandStart(text: string): Option[IslandMarker] =
   except JsonParsingError:
     none[IslandMarker]()
 
-proc scanIslands*(doc: Document): seq[IslandMarker] =
-  ## Walks all comment nodes in the document looking for Nexum markers.
+proc scanIslands*(root: Node): seq[IslandMarker] =
+  ## Walks all comment nodes under `root` looking for Nexum island markers.
   result = @[]
-  var stack: seq[Node] = @[Node(doc)]
+  var stack: seq[Node] = @[root]
 
   while stack.len > 0:
     let node = stack.pop()
@@ -97,25 +97,65 @@ proc scanIslands*(doc: Document): seq[IslandMarker] =
 # Hydration entry
 # ---------------------------------------------------------------------------
 
-var islandRegistry: Table[string, proc(props: JsonNode, root: Element)]
+type
+  IslandFactory* = proc(props: JsonNode, root: Element): Node {.closure.}
 
-proc registerIsland*(id: string; factory: proc(props: JsonNode, root: Element)) =
+var islandRegistry*: Table[string, IslandFactory]
+
+proc registerIsland*(id: string; factory: IslandFactory) =
   islandRegistry[id] = factory
 
+proc runIslandFactory(factory: IslandFactory; props: JsonNode; root: Element;
+                      hydrating: bool): Node =
+  if hydrating:
+    startHydration(root)
+    try:
+      result = factory(props, root)
+    finally:
+      stopHydration()
+  else:
+    result = factory(props, root)
+
 proc hydrateIsland*(marker: IslandMarker) =
-  ## Given a marker, runs the island's client bootstrap on the existing DOM.
-  ## 1. Deserialize props.
-  ## 2. Instantiate component with props.
-  ## 3. Walk expected shape vs actual DOM, binding nodes to signals.
-  ## 4. Attach event listeners.
-  if marker.rootElement == nil:
+  ## Binds an island to its existing SSR DOM. If binding fails or mismatches,
+  ## disposes partial work, clears the SSR nodes between markers, and remounts.
+  if marker.rootElement == nil or marker.startComment == nil or marker.endComment == nil:
     return
   let factory = islandRegistry.getOrDefault(marker.id)
-  if factory != nil:
-    factory(marker.props, marker.rootElement)
+  if factory == nil:
+    return
 
-proc hydrateDocument*(doc: Document = document) =
-  ## Scans and hydrates all islands in the document.
-  let islands = scanIslands(doc)
+  let hydScope = newScope()
+  var failed = false
+  try:
+    discard runInScope(hydScope, proc(): Node =
+      runIslandFactory(factory, marker.props, marker.rootElement, true)
+    )
+  except CatchableError:
+    failed = true
+  if nexumHydrationMismatch:
+    failed = true
+
+  if failed:
+    hydScope.dispose()
+    stopHydration()
+    nexumHydrationMismatch = false
+    let parent = marker.startComment.parentNode
+    if parent != nil:
+      var curr = marker.startComment.nextSibling
+      while curr != nil and curr != marker.endComment:
+        let nxt = curr.nextSibling
+        removeChild(curr.parentNode, curr)
+        curr = nxt
+      let mountScope = newScope()
+      let fresh = runInScope(mountScope, proc(): Node =
+        runIslandFactory(factory, marker.props, marker.rootElement, false)
+      )
+      if fresh != nil:
+        insertBefore(parent, fresh, marker.endComment)
+
+proc hydrateDocument*(root: Node = document) =
+  ## Scans and hydrates all islands under `root` (defaults to the whole document).
+  let islands = scanIslands(root)
   for im in islands:
     hydrateIsland(im)

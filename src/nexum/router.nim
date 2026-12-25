@@ -52,7 +52,15 @@ proc getRouteData*(): string =
 
 proc match*(r: Router; url: string): (Route, Table[string, string]) =
   ## Match a URL against registered routes. Returns the matched route and captured params.
-  let urlSegments = url.split('/')
+  ## Query strings and hash fragments are ignored for segment matching.
+  var cleanUrl = url
+  let hashIdx = cleanUrl.find('#')
+  if hashIdx >= 0:
+    cleanUrl = cleanUrl[0 ..< hashIdx]
+  let queryIdx = cleanUrl.find('?')
+  if queryIdx >= 0:
+    cleanUrl = cleanUrl[0 ..< queryIdx]
+  let urlSegments = cleanUrl.split('/')
   for route in r.routes:
     if route.segments.len != urlSegments.len:
       continue
@@ -76,18 +84,60 @@ proc match*(r: Router; url: string): (Route, Table[string, string]) =
 when defined(js):
   var onNavigate*: proc(url: string) {.closure.} = nil
 
-  let locationPathname* {.importjs: "document.location.pathname".}: cstring
+  proc locationPathname*(): string = $window.location.pathname
+  proc locationFullPath*(): string =
+    $window.location.pathname & $window.location.search & $window.location.hash
+  proc linkOrigin(a: Element): cstring {.importjs: "#.origin".}
+  proc windowOrigin(): cstring = window.location.origin
+  proc attrValue(e: Element; name: cstring): cstring {.importjs: "(#).getAttribute(#) || ''".}
+  proc linkFullPath(a: Element): cstring {.importjs: "(function(el){ return el.pathname + el.search + el.hash })(#)".}
+
+  var popstateInstalled = false
+  var linkListenerInstalled = false
 
   proc navigate*(url: string) =
     ## Push state and trigger client-side route handler.
-    proc pushState(u: string) {.importjs: "history.pushState(null, '', #)".}
-    pushState(url)
+    proc pushState(u: cstring) {.importjs: "history.pushState(null, '', #)".}
+    pushState(cstring(url))
     if onNavigate != nil:
       onNavigate(url)
 
   proc setupPopstateListener*() =
     ## Call once on app startup to handle browser back/forward.
+    if popstateInstalled:
+      return
+    popstateInstalled = true
     window.addEventListener(cstring("popstate"), proc(ev: Event) =
       if onNavigate != nil:
-        onNavigate($locationPathname)
+        onNavigate(locationFullPath())
+    )
+
+  proc setupLinkListener*() =
+    ## Intercept same-origin <a> clicks and route them through `navigate`
+    ## instead of performing a full page reload.
+    if linkListenerInstalled:
+      return
+    linkListenerInstalled = true
+    document.addEventListener(cstring("click"), proc(ev: Event) =
+      let mev = cast[MouseEvent](ev)
+      if mev.button != 0 or mev.ctrlKey or mev.metaKey or mev.shiftKey or mev.altKey:
+        return
+      if ev.target == nil:
+        return
+      let anchorNode = ev.target.closest(cstring"a")
+      if anchorNode == nil:
+        return
+      let a = cast[Element](anchorNode)
+      if attrValue(a, cstring"download").len > 0:
+        return
+      let targetAttr = $attrValue(a, cstring"target")
+      if targetAttr.len > 0 and targetAttr != "_self":
+        return
+      let rawHref = $attrValue(a, cstring"href")
+      if rawHref.len == 0 or rawHref[0] == '#':
+        return
+      if linkOrigin(a) != windowOrigin():
+        return
+      ev.preventDefault()
+      navigate($linkFullPath(a))
     )

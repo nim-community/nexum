@@ -52,6 +52,8 @@ suite "SSR Renderer":
           span: "hidden"
     check TestIf().contains("visible")
     check not TestIf().contains("hidden")
+    check TestIf().contains("<!--nexum:if-->")
+    check TestIf().contains("<!--/nexum:if-->")
 
   test "buildHtml for loop":
     proc TestFor(): auto =
@@ -63,6 +65,8 @@ suite "SSR Renderer":
     check html.contains("<li>1</li>")
     check html.contains("<li>2</li>")
     check html.contains("<li>3</li>")
+    check html.contains("<!--nexum:for-->")
+    check html.contains("<!--/nexum:for-->")
 
   test "buildHtml let inside for loop":
     proc TestLetInFor(): auto =
@@ -139,6 +143,8 @@ suite "SSR Renderer":
         else:
           span: "unknown"
     check TestCase().contains("green")
+    check TestCase().contains("<!--nexum:case-->")
+    check TestCase().contains("<!--/nexum:case-->")
 
   test "buildHtml component call":
     proc Inner(): auto =

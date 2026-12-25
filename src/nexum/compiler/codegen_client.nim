@@ -18,13 +18,197 @@ proc nextVar(s: var ClientGenState; prefix = "n"): string =
   inc s.varCounter
 
 proc genNode(ir: IrNode; state: var ClientGenState; parentVar: string;
+             stmts: var seq[NimNode]): string
+
+proc appendToParent(parentVar, childVar: string): NimNode =
+  newCall(newDotExpr(ident(parentVar), ident"appendChild"), ident(childVar))
+
+proc createDomCall(methName: string; args: openArray[NimNode]): NimNode =
+  newCall(newDotExpr(ident"document", ident(methName)), args)
+
+proc makeForNode(ir: IrNode; bodyStmts: seq[NimNode]): NimNode =
+  result = newNimNode(nnkForStmt)
+  for v in ir.forVars:
+    result.add(v)
+  result.add(ir.forIterable)
+  result.add(newStmtList(bodyStmts))
+
+proc buildIfStmt(ir: IrNode; state: var ClientGenState; targetParent: string): NimNode =
+  var ifStmt = newTree(nnkIfStmt)
+  for branch in ir.ifBranches:
+    var branchStmts: seq[NimNode] = @[]
+    for ch in branch.body:
+      discard genNode(ch, state, targetParent, branchStmts)
+    ifStmt.add(newTree(nnkElifBranch, branch.cond, newStmtList(branchStmts)))
+  if ir.ifElse.len > 0:
+    var elseStmts: seq[NimNode] = @[]
+    for ch in ir.ifElse:
+      discard genNode(ch, state, targetParent, elseStmts)
+    ifStmt.add(newTree(nnkElse, newStmtList(elseStmts)))
+  result = ifStmt
+
+proc buildCaseStmt(ir: IrNode; state: var ClientGenState; targetParent: string): NimNode =
+  var caseStmt = newTree(nnkCaseStmt, ir.caseDisc)
+  for branch in ir.caseBranches:
+    var branchStmts: seq[NimNode] = @[]
+    for ch in branch.body:
+      discard genNode(ch, state, targetParent, branchStmts)
+    if branch.values.len == 0:
+      caseStmt.add(newTree(nnkElse, newStmtList(branchStmts)))
+    else:
+      var ofBranch = newTree(nnkOfBranch)
+      for v in branch.values:
+        ofBranch.add(v)
+      ofBranch.add(newStmtList(branchStmts))
+      caseStmt.add(ofBranch)
+  result = caseStmt
+
+proc buildForStmt(ir: IrNode; state: var ClientGenState; targetParent: string): NimNode =
+  var forBodyStmts: seq[NimNode] = @[]
+  for ch in ir.forBody:
+    discard genNode(ch, state, targetParent, forBodyStmts)
+  result = makeForNode(ir, forBodyStmts)
+
+proc buildByKind(ir: IrNode; kind: NodeKind; state: var ClientGenState; targetParent: string): NimNode =
+  case kind
+  of nkIf: result = buildIfStmt(ir, state, targetParent)
+  of nkCase: result = buildCaseStmt(ir, state, targetParent)
+  of nkFor: result = buildForStmt(ir, state, targetParent)
+  else: result = newStmtList()
+
+proc nimHasLoopControl(n: NimNode): bool =
+  case n.kind
+  of nnkBreakStmt, nnkContinueStmt:
+    return true
+  of nnkForStmt, nnkWhileStmt, nnkProcDef, nnkLambda, nnkFuncDef,
+     nnkMethodDef, nnkIteratorDef, nnkTemplateDef, nnkMacroDef:
+    return false
+  else:
+    for ch in n:
+      if nimHasLoopControl(ch):
+        return true
+  false
+
+proc irHasLoopControl(nodes: seq[IrNode]): bool =
+  for ir in nodes:
+    case ir.kind
+    of nkStmt:
+      if nimHasLoopControl(ir.expr): return true
+    of nkIf:
+      for b in ir.ifBranches:
+        if irHasLoopControl(b.body): return true
+      if irHasLoopControl(ir.ifElse): return true
+    of nkCase:
+      for b in ir.caseBranches:
+        if irHasLoopControl(b.body): return true
+    of nkFragment:
+      if irHasLoopControl(ir.fragmentChildren): return true
+    of nkElement:
+      if irHasLoopControl(ir.children): return true
+    else:
+      discard
+  false
+
+proc hasFreeLoopControl(ir: IrNode; kind: NodeKind): bool =
+  case kind
+  of nkIf:
+    for b in ir.ifBranches:
+      if irHasLoopControl(b.body): return true
+    return irHasLoopControl(ir.ifElse)
+  of nkCase:
+    for b in ir.caseBranches:
+      if irHasLoopControl(b.body): return true
+  else:
+    discard
+  false
+
+proc kindText(kind: NodeKind): string =
+  case kind
+  of nkIf: "if"
+  of nkCase: "case"
+  else: "for"
+
+proc genReactiveBlock(startText, endText: string; parentVar: string;
+                      ir: IrNode; kind: NodeKind;
+                      state: var ClientGenState; stmts: var seq[NimNode]): string =
+  ## Emits paired comment anchors around a signal-driven block.
+  ## Initial hydration binds existing SSR nodes; later runs replace the range.
+  let startVar = state.nextVar("startA")
+  let endVar = state.nextVar("endA")
+  let fragVar = state.nextVar("frag")
+  let currVar = state.nextVar("curr")
+  let nxtVar = state.nextVar("nxt")
+
+  # Generate bind statements before CSR statements so variable names are deterministic.
+  let bindStmt = buildByKind(ir, kind, state, parentVar)
+  let buildStmt = buildByKind(ir, kind, state, fragVar)
+
+  stmts.add(newLetStmt(ident(startVar), createDomCall("createComment", [newLit(startText)])))
+  stmts.add(appendToParent(parentVar, startVar))
+  stmts.add(newVarStmt(ident(endVar), newCall(ident"Node", newNilLit())))
+
+  let cleanupStmt = newStmtList(
+    newVarStmt(ident(currVar), newDotExpr(ident(startVar), ident"nextSibling")),
+    newTree(nnkWhileStmt,
+      newTree(nnkInfix, ident"and",
+        newTree(nnkInfix, ident"!=", ident(currVar), newNilLit()),
+        newTree(nnkInfix, ident"!=", ident(currVar), ident(endVar))
+      ),
+      newStmtList(
+        newLetStmt(ident(nxtVar), newDotExpr(ident(currVar), ident"nextSibling")),
+        newCall(ident"removeChild", newDotExpr(ident(currVar), ident"parentNode"), ident(currVar)),
+        newAssignment(ident(currVar), ident(nxtVar))
+      )
+    )
+  )
+
+  let elseBody = newStmtList(
+    cleanupStmt,
+    newLetStmt(ident(fragVar), createDomCall("createDocumentFragment", [])),
+    buildStmt,
+    newCall(ident"insertBefore",
+      newDotExpr(ident(startVar), ident"parentNode"), ident(fragVar), ident(endVar))
+  )
+
+  let effectBody = newStmtList(
+    newTree(nnkIfStmt,
+      newTree(nnkElifBranch, ident"nexumHydrating", newStmtList(bindStmt)),
+      newTree(nnkElse, elseBody))
+  )
+
+  stmts.add(newCall(ident"createEffect", newProc(body = effectBody, procType = nnkLambda)))
+
+  stmts.add(newAssignment(ident(endVar), createDomCall("createComment", [newLit(endText)])))
+  stmts.add(appendToParent(parentVar, endVar))
+  result = startVar
+
+proc genControlFlow(ir: IrNode; state: var ClientGenState; parentVar: string;
+                    stmts: var seq[NimNode]; startText, endText: string;
+                    kind: NodeKind): string =
+  if parentVar == "":
+    let fragVar = state.nextVar("rootFrag")
+    stmts.add(newLetStmt(ident(fragVar), createDomCall("createDocumentFragment", [])))
+    discard genNode(ir, state, fragVar, stmts)
+    return fragVar
+
+  if hasFreeLoopControl(ir, kind):
+    # Preserve break/continue targeting an enclosing template loop.
+    let markerVar = state.nextVar("anchor")
+    stmts.add(newLetStmt(ident(markerVar), createDomCall("createComment", [newLit(kindText(kind))])))
+    stmts.add(appendToParent(parentVar, markerVar))
+    stmts.add(buildByKind(ir, kind, state, parentVar))
+    return markerVar
+
+  result = genReactiveBlock(startText, endText, parentVar, ir, kind, state, stmts)
+
+proc genNode(ir: IrNode; state: var ClientGenState; parentVar: string;
              stmts: var seq[NimNode]): string =
   case ir.kind
   of nkElement:
     let varName = state.nextVar()
     stmts.add(newLetStmt(
       ident(varName),
-      newCall(newDotExpr(ident"document", ident"createElement"), newLit(ir.tag))
+      createDomCall("createElement", [newLit(ir.tag)])
     ))
 
     for at in ir.attrs:
@@ -59,10 +243,7 @@ proc genNode(ir: IrNode; state: var ClientGenState; parentVar: string;
       discard genNode(ch, state, varName, stmts)
 
     if parentVar != "":
-      stmts.add(newCall(
-        newDotExpr(ident(parentVar), ident"appendChild"),
-        ident(varName)
-      ))
+      stmts.add(appendToParent(parentVar, varName))
     result = varName
 
   of nkText:
@@ -70,7 +251,7 @@ proc genNode(ir: IrNode; state: var ClientGenState; parentVar: string;
     if ir.textExpr != nil:
       stmts.add(newLetStmt(
         ident(varName),
-        newCall(newDotExpr(ident"document", ident"createTextNode"), newLit"")
+        createDomCall("createTextNode", [newLit""])
       ))
       let effectBody = newStmtList(
         newAssignment(
@@ -85,28 +266,17 @@ proc genNode(ir: IrNode; state: var ClientGenState; parentVar: string;
     else:
       stmts.add(newLetStmt(
         ident(varName),
-        newCall(newDotExpr(ident"document", ident"createTextNode"), newLit(ir.textStatic))
+        createDomCall("createTextNode", [newLit(ir.textStatic)])
       ))
     if parentVar != "":
-      stmts.add(newCall(
-        newDotExpr(ident(parentVar), ident"appendChild"),
-        ident(varName)
-      ))
+      stmts.add(appendToParent(parentVar, varName))
     result = varName
 
   of nkExpr:
-    # A raw expression in template position. On the client this is appended
-    # directly as a DOM node (the caller is responsible for passing a Node,
-    # e.g. a pre-created text node: `let t = createTextNode(""); ... t`).
-    # For dynamic *string* text, use the `$expr` prefix (parsed as nkText) or
-    # string concatenation with `&` -- both of which create proper text nodes.
     let varName = state.nextVar()
     stmts.add(newLetStmt(ident(varName), ir.expr))
     if parentVar != "":
-      stmts.add(newCall(
-        newDotExpr(ident(parentVar), ident"appendChild"),
-        ident(varName)
-      ))
+      stmts.add(newCall(ident"appendValue", ident(parentVar), ident(varName)))
     result = varName
 
   of nkStmt:
@@ -117,10 +287,7 @@ proc genNode(ir: IrNode; state: var ClientGenState; parentVar: string;
     let varName = state.nextVar()
     stmts.add(newLetStmt(ident(varName), ir.compProps))
     if parentVar != "":
-      stmts.add(newCall(
-        newDotExpr(ident(parentVar), ident"appendChild"),
-        ident(varName)
-      ))
+      stmts.add(appendToParent(parentVar, varName))
     result = varName
 
   of nkIsland:
@@ -136,207 +303,43 @@ proc genNode(ir: IrNode; state: var ClientGenState; parentVar: string;
     let compCall = newCall(ident(ir.compType), propsJson)
     stmts.add(newLetStmt(ident(varName), compCall))
     if parentVar != "":
-      stmts.add(newCall(
-        newDotExpr(ident(parentVar), ident"appendChild"),
-        ident(varName)
-      ))
+      stmts.add(appendToParent(parentVar, varName))
     result = varName
 
   of nkFragment:
     if ir.fragmentChildren.len == 0:
       let varName = state.nextVar()
-      stmts.add(newLetStmt(
-        ident(varName),
-        newCall(newDotExpr(ident"document", ident"createComment"), newLit"fragment")
-      ))
+      stmts.add(newLetStmt(ident(varName), createDomCall("createComment", [newLit"fragment"])))
       if parentVar != "":
-        stmts.add(newCall(
-          newDotExpr(ident(parentVar), ident"appendChild"),
-          ident(varName)
-        ))
+        stmts.add(appendToParent(parentVar, varName))
       result = varName
     elif ir.fragmentChildren.len == 1:
       result = genNode(ir.fragmentChildren[0], state, parentVar, stmts)
     else:
       if parentVar != "":
-        # Append all children directly to parent; no wrapper needed
-        for i, ch in ir.fragmentChildren:
+        result = ""
+        for ch in ir.fragmentChildren:
           let childVar = genNode(ch, state, parentVar, stmts)
-          if i == 0:
+          if result.len == 0 and childVar.len > 0:
             result = childVar
       else:
-        # No parent — need a DocumentFragment to hold children
-        let fragVar = state.nextVar()
-        stmts.add(newLetStmt(
-          ident(fragVar),
-          newCall(newDotExpr(ident"document", ident"createDocumentFragment"))
-        ))
+        let fragVar = state.nextVar("frag")
+        stmts.add(newLetStmt(ident(fragVar), createDomCall("createDocumentFragment", [])))
         for ch in ir.fragmentChildren:
           discard genNode(ch, state, fragVar, stmts)
         result = fragVar
 
   of nkIf:
-    if parentVar != "":
-      let anchorVar = state.nextVar()
-      stmts.add(newLetStmt(
-        ident(anchorVar),
-        newCall(newDotExpr(ident"document", ident"createComment"), newLit"if")
-      ))
-      stmts.add(newCall(
-        newDotExpr(ident(parentVar), ident"appendChild"),
-        ident(anchorVar)
-      ))
-      var ifStmt = newTree(nnkIfStmt)
-      for branch in ir.ifBranches:
-        var branchStmts: seq[NimNode] = @[]
-        for ch in branch.body:
-          discard genNode(ch, state, parentVar, branchStmts)
-        ifStmt.add(newTree(nnkElifBranch, branch.cond, newStmtList(branchStmts)))
-      if ir.ifElse.len > 0:
-        var elseStmts: seq[NimNode] = @[]
-        for ch in ir.ifElse:
-          discard genNode(ch, state, parentVar, elseStmts)
-        ifStmt.add(newTree(nnkElse, newStmtList(elseStmts)))
-      stmts.add(ifStmt)
-      result = anchorVar
-    else:
-      let fragVar = state.nextVar()
-      stmts.add(newLetStmt(
-        ident(fragVar),
-        newCall(newDotExpr(ident"document", ident"createDocumentFragment"))
-      ))
-      var ifStmt = newTree(nnkIfStmt)
-      for branch in ir.ifBranches:
-        var branchStmts: seq[NimNode] = @[]
-        for ch in branch.body:
-          discard genNode(ch, state, fragVar, branchStmts)
-        ifStmt.add(newTree(nnkElifBranch, branch.cond, newStmtList(branchStmts)))
-      if ir.ifElse.len > 0:
-        var elseStmts: seq[NimNode] = @[]
-        for ch in ir.ifElse:
-          discard genNode(ch, state, fragVar, elseStmts)
-        ifStmt.add(newTree(nnkElse, newStmtList(elseStmts)))
-      stmts.add(ifStmt)
-      result = fragVar
+    result = genControlFlow(ir, state, parentVar, stmts,
+      "nexum:if", "/nexum:if", nkIf)
 
   of nkFor:
-    if parentVar != "":
-      let anchorVar = state.nextVar()
-      let prevNodesVar = state.nextVar("prevNodes")
-      stmts.add(newLetStmt(
-        ident(anchorVar),
-        newCall(newDotExpr(ident"document", ident"createComment"), newLit"for")
-      ))
-      stmts.add(newCall(
-        newDotExpr(ident(parentVar), ident"appendChild"),
-        ident(anchorVar)
-      ))
-      stmts.add(newVarStmt(
-        ident(prevNodesVar),
-        newCall(newTree(nnkBracketExpr, ident"newSeq", ident"Node"))
-      ))
-
-      var effectBody = newStmtList()
-
-      # Remove previously-created nodes before re-rendering
-      let oldNodeVar = state.nextVar("oldNode")
-      effectBody.add(newTree(nnkForStmt,
-        ident(oldNodeVar),
-        ident(prevNodesVar),
-        newStmtList(
-          newIfStmt((
-            newTree(nnkInfix, ident"!=", newDotExpr(ident(oldNodeVar), ident"parentNode"), newNilLit()),
-            newStmtList(
-              newCall(
-                newDotExpr(newDotExpr(ident(oldNodeVar), ident"parentNode"), ident"removeChild"),
-                ident(oldNodeVar)
-        )
-      )
-        ))
-      )
-      ))
-      effectBody.add(newCall(newDotExpr(ident(prevNodesVar), ident"setLen"), newLit(0)))
-
-      var forBodyStmts: seq[NimNode] = @[]
-      var nodeVars: seq[string] = @[]
-      for ch in ir.forBody:
-        let nodeVar = genNode(ch, state, parentVar, forBodyStmts)
-        # nkStmt (let/var/continue/etc.) returns "" — they emit no DOM node, so
-        # don't track them in prevNodes (avoids ident("") build errors).
-        if nodeVar.len > 0:
-          nodeVars.add(nodeVar)
-      for nv in nodeVars:
-        forBodyStmts.add(newCall(newDotExpr(ident(prevNodesVar), ident"add"), ident(nv)))
-
-      effectBody.add(newTree(nnkForStmt, ir.forVar, ir.forIterable, newStmtList(forBodyStmts)))
-
-      stmts.add(newCall(ident"createEffect", newProc(body = effectBody, procType = nnkLambda)))
-      result = anchorVar
-    else:
-      let fragVar = state.nextVar()
-      stmts.add(newLetStmt(
-        ident(fragVar),
-        newCall(newDotExpr(ident"document", ident"createDocumentFragment"))
-      ))
-      var forBodyStmts: seq[NimNode] = @[]
-      for ch in ir.forBody:
-        discard genNode(ch, state, fragVar, forBodyStmts)
-      stmts.add(newTree(nnkForStmt, ir.forVar, ir.forIterable, newStmtList(forBodyStmts)))
-      result = fragVar
+    result = genControlFlow(ir, state, parentVar, stmts,
+      "nexum:for", "/nexum:for", nkFor)
 
   of nkCase:
-    if parentVar != "":
-      let anchorVar = state.nextVar()
-      stmts.add(newLetStmt(
-        ident(anchorVar),
-        newCall(newDotExpr(ident"document", ident"createComment"), newLit"case")
-      ))
-      stmts.add(newCall(
-        newDotExpr(ident(parentVar), ident"appendChild"),
-        ident(anchorVar)
-      ))
-      var caseStmt = newTree(nnkCaseStmt, ir.caseDisc)
-      for branch in ir.caseBranches:
-        if branch.values.len == 0:
-          var elseStmts: seq[NimNode] = @[]
-          for ch in branch.body:
-            discard genNode(ch, state, parentVar, elseStmts)
-          caseStmt.add(newTree(nnkElse, newStmtList(elseStmts)))
-        else:
-          var ofBranch = newTree(nnkOfBranch)
-          for v in branch.values:
-            ofBranch.add(v)
-          var branchStmts: seq[NimNode] = @[]
-          for ch in branch.body:
-            discard genNode(ch, state, parentVar, branchStmts)
-          ofBranch.add(newStmtList(branchStmts))
-          caseStmt.add(ofBranch)
-      stmts.add(caseStmt)
-      result = anchorVar
-    else:
-      let fragVar = state.nextVar()
-      stmts.add(newLetStmt(
-        ident(fragVar),
-        newCall(newDotExpr(ident"document", ident"createDocumentFragment"))
-      ))
-      var caseStmt = newTree(nnkCaseStmt, ir.caseDisc)
-      for branch in ir.caseBranches:
-        if branch.values.len == 0:
-          var elseStmts: seq[NimNode] = @[]
-          for ch in branch.body:
-            discard genNode(ch, state, fragVar, elseStmts)
-          caseStmt.add(newTree(nnkElse, newStmtList(elseStmts)))
-        else:
-          var ofBranch = newTree(nnkOfBranch)
-          for v in branch.values:
-            ofBranch.add(v)
-          var branchStmts: seq[NimNode] = @[]
-          for ch in branch.body:
-            discard genNode(ch, state, fragVar, branchStmts)
-          ofBranch.add(newStmtList(branchStmts))
-          caseStmt.add(ofBranch)
-      stmts.add(caseStmt)
-      result = fragVar
+    result = genControlFlow(ir, state, parentVar, stmts,
+      "nexum:case", "/nexum:case", nkCase)
 
 proc genClient*(ir: IrNode; analysis: TemplateAnalysis): NimNode =
   ## Returns a Nim AST block that builds the DOM and wires signals.

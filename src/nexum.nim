@@ -30,8 +30,12 @@ export router
 import nexum/macros
 export macros
 
+# buildHtml macro
+import nexum/compiler/buildhtml
+export buildhtml
+
 # Scoped CSS
 import nexum/compiler/style
 export style
 
-# Compiler layer is used implicitly via buildHtml; not re-exported here.
+# Compiler parser/analyzer modules remain importable under nexum/compiler/*

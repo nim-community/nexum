@@ -111,10 +111,14 @@ proc genNode(ir: IrNode; stmts: var seq[NimNode]) =
     ))
 
   of nkFragment:
-    for ch in ir.fragmentChildren:
-      genNode(ch, stmts)
+    if ir.fragmentChildren.len == 0:
+      stmts.add(newCall(newDotExpr(ident"ctx", ident"write"), newLit"<!--fragment-->"))
+    else:
+      for ch in ir.fragmentChildren:
+        genNode(ch, stmts)
 
   of nkIf:
+    stmts.add(newCall(newDotExpr(ident"ctx", ident"write"), newLit"<!--nexum:if-->"))
     var ifStmt = newTree(nnkIfStmt)
     for branch in ir.ifBranches:
       var branchStmts: seq[NimNode] = @[]
@@ -127,14 +131,23 @@ proc genNode(ir: IrNode; stmts: var seq[NimNode]) =
         genNode(ch, elseStmts)
       ifStmt.add(newTree(nnkElse, newStmtList(elseStmts)))
     stmts.add(ifStmt)
+    stmts.add(newCall(newDotExpr(ident"ctx", ident"write"), newLit"<!--/nexum:if-->"))
 
   of nkFor:
+    stmts.add(newCall(newDotExpr(ident"ctx", ident"write"), newLit"<!--nexum:for-->"))
     var forBodyStmts: seq[NimNode] = @[]
     for ch in ir.forBody:
       genNode(ch, forBodyStmts)
-    stmts.add(newTree(nnkForStmt, ir.forVar, ir.forIterable, newStmtList(forBodyStmts)))
+    var forNode = newNimNode(nnkForStmt)
+    for v in ir.forVars:
+      forNode.add(v)
+    forNode.add(ir.forIterable)
+    forNode.add(newStmtList(forBodyStmts))
+    stmts.add(forNode)
+    stmts.add(newCall(newDotExpr(ident"ctx", ident"write"), newLit"<!--/nexum:for-->"))
 
   of nkCase:
+    stmts.add(newCall(newDotExpr(ident"ctx", ident"write"), newLit"<!--nexum:case-->"))
     var caseStmt = newTree(nnkCaseStmt, ir.caseDisc)
     for branch in ir.caseBranches:
       if branch.values.len == 0:
@@ -152,6 +165,7 @@ proc genNode(ir: IrNode; stmts: var seq[NimNode]) =
         ofBranch.add(newStmtList(branchStmts))
         caseStmt.add(ofBranch)
     stmts.add(caseStmt)
+    stmts.add(newCall(newDotExpr(ident"ctx", ident"write"), newLit"<!--/nexum:case-->"))
 
 proc genServer*(ir: IrNode; analysis: TemplateAnalysis): NimNode =
   ## Returns a Nim AST block that writes HTML into a `ctx: RenderContext`.

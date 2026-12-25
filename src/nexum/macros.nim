@@ -43,26 +43,16 @@ macro island*(p: untyped): untyped =
   when defined(js):
     let nameNode = procDef[0]
     let name = if nameNode.kind == nnkPostfix: $nameNode[1] else: $nameNode
-    # Register a hydration factory that reuses the existing SSR DOM.
-    # It runs the component proc with DOM creation intercepted so that
-    # `document.createElement` / `createTextNode` return existing nodes
-    # from the SSR tree instead of creating fresh ones. Effects and event
-    # listeners are thereby attached directly to the preserved DOM.
+    # Factory builds the island component with `props` and returns its root Node.
+    # hydrateIsland wraps the call in startHydration/stopHydration when binding
+    # existing SSR DOM, or calls it directly when remounting after a mismatch.
     let factory = newProc(
-      params = @[newEmptyNode(),
+      params = @[ident"Node",
         newIdentDefs(ident"props", ident"JsonNode"),
         newIdentDefs(ident"root", ident"Element")],
-      body = newTree(nnkTryStmt,
-        newStmtList(
-          newCall(ident"startHydration", ident"root"),
-          newTree(nnkDiscardStmt, newCall(ident(name), ident"props"))
+      body = newStmtList(
+        newCall(ident(name), ident"props")
       ),
-      newTree(nnkFinally,
-        newStmtList(
-          newCall(ident"stopHydration")
-        )
-      )
-    ),
       procType = nnkLambda
     )
     let regCall = newCall(ident"registerIsland", newLit(name), factory)

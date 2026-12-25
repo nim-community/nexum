@@ -20,7 +20,9 @@ proc newScope*(parent: Scope = nil): Scope =
   Scope(parent: parent)
 
 proc onCleanup*(fn: CleanupFn) =
-  if currentScope != nil:
+  if currentEffect != nil:
+    currentEffect.cleanups.add(fn)
+  elif currentScope != nil:
     currentScope.cleanups.add(fn)
 
 proc onMount*(fn: proc()) =

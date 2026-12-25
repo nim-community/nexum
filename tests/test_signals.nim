@@ -61,3 +61,44 @@ suite "Signals":
       )
     )
     check cleaned == false
+
+  test "effect re-tracks conditional dependencies":
+    let useA = signal(true)
+    let a = signal(1)
+    let b = signal(10)
+    var runs = 0
+    createEffect(proc() =
+      if useA():
+        discard a()
+      else:
+        discard b()
+      inc runs
+    )
+    check runs == 1
+    b.set(11)
+    check runs == 1
+    useA.set(false)
+    check runs == 2
+    a.set(2)
+    check runs == 2
+    b.set(12)
+    check runs == 3
+
+  test "re-running outer effect disposes nested effects":
+    let outerSig = signal(true)
+    let innerSig = signal(0)
+    var innerRuns = 0
+    var innerCleanups = 0
+    createEffect(proc() =
+      if outerSig():
+        createEffect(proc() =
+          onCleanup(proc() = inc innerCleanups)
+          discard innerSig()
+          inc innerRuns
+        )
+    )
+    check innerRuns == 1
+    outerSig.set(false)
+    check innerCleanups == 1
+    innerSig.set(1)
+    check innerRuns == 1  # old nested effect was disposed; none replaced it

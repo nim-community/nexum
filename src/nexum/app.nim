@@ -2,8 +2,8 @@
 
 import router
 when defined(js):
-  import std/json
   import runtime/[dom, hydrate]
+  import core/scope
 
 type
   AppConfig* = object
@@ -32,41 +32,52 @@ when defined(js):
       result = ""
 
   proc startClient*(app: App; renderFn: proc(): Node) =
-    ## Client entry point without routing.
+    ## Client entry point without routing. Hydrates SSR islands when present
+    ## and hydration is enabled; otherwise performs a pure CSR mount into root.
     let root = document.querySelector(cstring("#" & app.config.rootId))
     if root == nil:
       raise newException(ValueError, "Root element #" & app.config.rootId & " not found")
-    if app.config.enableHydration and app.config.enableIslands:
+    if app.config.enableHydration and app.config.enableIslands and scanIslands(root).len > 0:
       hydrateDocument()
     else:
       root.innerHTML = ""
-      root.appendChild(renderFn())
+      let mountScope = newScope()
+      let node = runInScope(mountScope, proc(): Node = renderFn())
+      root.appendChild(node)
 
   proc startClient*(app: App; router: Router) =
-    ## Client entry point with isomorphic router.
+    ## Client entry point with isomorphic router. Hydrates SSR islands on the
+    ## initial page when present, otherwise renders routes client-side.
     let root = document.querySelector(cstring("#" & app.config.rootId))
     if root == nil:
       raise newException(ValueError, "Root element #" & app.config.rootId & " not found")
 
+    var currentRouteScope: Scope = nil
     proc renderRoute(url: string) =
       let (route, params) = router.match(url)
       if route.loader != nil:
         currentRouteData = route.loader()
       else:
         currentRouteData = ""
+      if currentRouteScope != nil:
+        currentRouteScope.dispose()
+      let routeScope = newScope()
+      currentRouteScope = routeScope
       root.innerHTML = ""
-      root.appendChild(route.handler(params))
+      let node = runInScope(routeScope, proc(): Node = route.handler(params))
+      root.appendChild(node)
 
     onNavigate = proc(url: string) =
       renderRoute(url)
 
     setupPopstateListener()
+    setupLinkListener()
 
-    if app.config.enableHydration and app.config.enableIslands:
+    if app.config.enableHydration and app.config.enableIslands and scanIslands(root).len > 0:
       currentRouteData = readHydratedData()
       hydrateDocument()
     else:
-      renderRoute($locationPathname)
+      renderRoute(locationFullPath())
 
 # ---------------------------------------------------------------------------
 # Server

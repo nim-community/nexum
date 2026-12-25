@@ -44,10 +44,12 @@ var nexumHydrateIndex*: int = 0
 var nexumHydrationMismatch*: bool = false
 
 proc tagName*(e: Element): cstring {.importjs: "#.tagName".}
+proc tagNameEq(e: Element; tag: cstring): bool {.importjs: "#.tagName.toLowerCase() === #.toLowerCase()".}
 
 proc startHydration*(root: Element) =
   ## Enter hydration mode for an island root.
   nexumHydrating = true
+  nexumHydrationMismatch = false
   nexumHydrateQueue = @[]
   nexumHydrateIndex = 0
   var stack = @[Node(root)]
@@ -70,30 +72,39 @@ proc stopHydration*() =
 proc jsCreateElement(d: Document; tag: cstring): Element {.importjs: "#.createElement(#)".}
 proc createElement*(d: Document; tag: cstring): Element =
   if nexumHydrating:
-    while nexumHydrateIndex < nexumHydrateQueue.len:
+    if nexumHydrateIndex < nexumHydrateQueue.len:
       let n = nexumHydrateQueue[nexumHydrateIndex]
-      inc nexumHydrateIndex
       if n.nodeType == ElementNode:
         let el = cast[Element](n)
-        if tagName(el) == tag:
+        if tagNameEq(el, tag):
+          inc nexumHydrateIndex
           return el
-        else:
-          nexumHydrationMismatch = true
-          break
+    nexumHydrationMismatch = true
   jsCreateElement(d, tag)
 
 proc jsCreateTextNode(d: Document; text: cstring): Node {.importjs: "#.createTextNode(#)".}
 proc createTextNode*(d: Document; text: cstring): Node =
   if nexumHydrating:
-    while nexumHydrateIndex < nexumHydrateQueue.len:
+    if nexumHydrateIndex < nexumHydrateQueue.len:
       let n = nexumHydrateQueue[nexumHydrateIndex]
-      inc nexumHydrateIndex
       if n.nodeType == TextNode:
+        inc nexumHydrateIndex
         return n
-      else:
-        nexumHydrationMismatch = true
-        break
+    nexumHydrationMismatch = true
   jsCreateTextNode(d, text)
+
+proc jsCreateComment(d: Document; text: cstring): Node {.importjs: "#.createComment(#)".}
+proc createComment*(d: Document; text: cstring): Node =
+  if nexumHydrating:
+    if nexumHydrateIndex < nexumHydrateQueue.len:
+      let n = nexumHydrateQueue[nexumHydrateIndex]
+      if n.nodeType == CommentNode and $n.nodeValue == $text:
+        inc nexumHydrateIndex
+        return n
+    nexumHydrationMismatch = true
+  jsCreateComment(d, text)
+
+proc createDocumentFragment*(d: Document): Node {.importjs: "#.createDocumentFragment()".}
 
 proc jsAppendChild(parent, child: Node) {.importjs: "#.appendChild(#)".}
 proc appendChild*(parent, child: Node) =
@@ -130,3 +141,10 @@ proc `innerHTML=`*(e: Element; v: cstring) {.importjs: "#.innerHTML = #".}
 proc target*(ev: Event): Element {.importjs: "#.target".}
 proc value*(e: Element): cstring {.importjs: "#.value".}
 proc `value=`*(e: Element; v: cstring) {.importjs: "#.value = #".}
+
+proc appendValue*[T](parent: Node; value: T) =
+  ## Appends a template expression result: DOM Nodes directly, other values as text nodes.
+  when T is Node:
+    dom.appendChild(parent, value)
+  else:
+    dom.appendChild(parent, dom.createTextNode(document, cstring($value)))
